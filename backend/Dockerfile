@@ -2,8 +2,8 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-# --omit=optional skips embedded-postgres' platform binaries (only used by local tests).
-RUN npm ci --omit=optional
+# No install scripts are needed to compile; --omit=optional skips embedded-postgres binaries (local tests only).
+RUN npm ci --omit=optional --ignore-scripts
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build
@@ -11,7 +11,7 @@ RUN npm run build
 FROM node:22-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --omit=optional
+RUN npm ci --omit=dev --ignore-scripts
 
 FROM node:22-alpine
 ENV NODE_ENV=production
