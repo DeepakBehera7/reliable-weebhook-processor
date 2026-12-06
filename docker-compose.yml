@@ -1,0 +1,98 @@
+name: webhook-processor
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks
+  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
+  LEASE_SECONDS: ${LEASE_SECONDS:-15}
+  HEARTBEAT_SECONDS: ${HEARTBEAT_SECONDS:-5}
+  BACKOFF_BASE_SECONDS: ${BACKOFF_BASE_SECONDS:-1}
+  BACKOFF_MAX_SECONDS: ${BACKOFF_MAX_SECONDS:-30}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
+  POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-250}
+
+# All backend roles share one image (API, worker, migrator differ only by command).
+x-backend-image: &backend-image
+  build: ./backend
+  image: webhook-processor-backend:local
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: webhooks
+    ports:
+      - "5433:5432" # exposed for psql / running the test suite against it
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d webhooks"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *backend-image
+    command: ["node", "dist/db/migrate-cli.js"]
+    environment: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *backend-image
+    command: ["node", "dist/main.js"]
+    environment:
+      <<: *backend-env
+      PORT: 4000
+    ports:
+      - "4000:4000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Two workers, each its own container. Explicit container names make
+  # `docker kill webhook-worker-1` easy for the crash demo. No restart policy,
+  # so a killed worker stays dead and recovery is visibly done by the other one.
+  worker-1:
+    <<: *backend-image
+    command: ["node", "dist/worker.js"]
+    container_name: webhook-worker-1
+    environment:
+      <<: *backend-env
+      WORKER_NAME: worker-1
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
+
+  worker-2:
+    <<: *backend-image
+    command: ["node", "dist/worker.js"]
+    container_name: webhook-worker-2
+    environment:
+      <<: *backend-env
+      WORKER_NAME: worker-2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  pgdata:
