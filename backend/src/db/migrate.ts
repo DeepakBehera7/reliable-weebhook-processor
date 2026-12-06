@@ -4,6 +4,11 @@ import { migrations } from './migrations';
 // Arbitrary constant: serialises concurrent migrators (e.g. several containers booting at once).
 const MIGRATION_LOCK_KEY = 727_001;
 
+/**
+ * Applies pending migrations in order, each in its own transaction so a failed
+ * migration leaves no partial schema. Safe to run from several processes at
+ * once: the advisory lock makes them take turns, and applied ids are skipped.
+ */
 export async function migrate(pool: Pool, log: (msg: string) => void = () => {}): Promise<void> {
   const client = await pool.connect();
   try {

@@ -29,6 +29,7 @@ export interface AppConfig extends ProcessorConfig {
   workerName: string;
 }
 
+/** Reads a numeric env var; fails fast at startup on bad values rather than misbehaving later. */
 function num(name: string, fallback: number, opts: { min?: number; integer?: boolean } = {}): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === '') return fallback;
@@ -42,6 +43,8 @@ function num(name: string, fallback: number, opts: { min?: number; integer?: boo
 export function loadProcessorConfig(): ProcessorConfig {
   const leaseSeconds = num('LEASE_SECONDS', 30, { min: 0.1 });
   const heartbeatSeconds = num('HEARTBEAT_SECONDS', leaseSeconds / 3, { min: 0.03 });
+  // At least two heartbeats must fit in one lease, so a single slow or lost
+  // heartbeat does not let the lease expire under a healthy worker.
   if (heartbeatSeconds >= leaseSeconds / 2) {
     throw new Error('HEARTBEAT_SECONDS must be less than half of LEASE_SECONDS');
   }

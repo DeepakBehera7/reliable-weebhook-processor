@@ -10,6 +10,10 @@ import { DatabaseModule } from './db/database.module';
 import { EventsRepository } from './events/events.repository';
 import { EventProcessor } from './processing/event-processor';
 
+/**
+ * Adapts the framework-free EventProcessor to Nest's lifecycle: start the slot
+ * loops once the app is up, stop them gracefully on SIGTERM/SIGINT.
+ */
 @Injectable()
 export class WorkerService implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private readonly processor: EventProcessor;

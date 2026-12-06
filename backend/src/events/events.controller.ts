@@ -12,10 +12,15 @@ import {
 import { EventsRepository } from './events.repository';
 import { EVENT_STATUSES, EventStatus } from './events.types';
 
+/**
+ * Read and operations endpoints used by the ops page and the demo scripts.
+ * Unauthenticated by design (auth is out of scope for the assessment).
+ */
 @Controller()
 export class EventsController {
   constructor(private readonly repo: EventsRepository) {}
 
+  /** Latest events (newest first) with attempt history; optional ?status= filter. */
   @Get('events')
   async list(@Query('status') status?: string, @Query('limit') limit?: string) {
     if (status && !EVENT_STATUSES.includes(status as EventStatus)) {
@@ -45,16 +50,19 @@ export class EventsController {
     return res.event;
   }
 
+  /** Raw business rows, so duplicate protection can be verified without psql. */
   @Get('processed-orders')
   processedOrders(@Query('eventId') eventId?: string) {
     return this.repo.processedOrders(eventId);
   }
 
+  /** Aggregate counters: events by status, processed_orders rows, duplicates, in-flight per worker. */
   @Get('stats')
   stats() {
     return this.repo.stats();
   }
 
+  /** Liveness plus database connectivity. */
   @Get('health')
   async health() {
     await this.repo.ping();

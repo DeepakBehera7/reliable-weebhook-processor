@@ -13,6 +13,7 @@ export type Simulation =
   | { kind: 'slow'; seconds: number }
   | { kind: 'invalid'; reason: string };
 
+/** A failed attempt. `retryable` decides between scheduling a retry and failing permanently. */
 export class ProcessingError extends Error {
   constructor(
     message: string,
@@ -23,6 +24,7 @@ export class ProcessingError extends Error {
   }
 }
 
+/** Parses data.simulate. Never throws: anything unrecognised becomes { kind: 'invalid' }. */
 export function parseSimulation(raw: unknown): Simulation {
   if (raw === undefined || raw === null) return { kind: 'ok' };
   if (typeof raw !== 'string') return { kind: 'invalid', reason: `simulate must be a string, got ${typeof raw}` };
@@ -39,6 +41,11 @@ export function parseSimulation(raw: unknown): Simulation {
   return { kind: 'invalid', reason: `unsupported simulate value "${raw}"` };
 }
 
+/**
+ * Performs the simulated work for one attempt: resolves on success, throws
+ * ProcessingError on failure, and rejects early if `signal` is aborted (lease
+ * lost or shutdown) so a slow attempt does not keep running for nothing.
+ */
 export async function runSimulation(sim: Simulation, attemptNumber: number, signal: AbortSignal): Promise<void> {
   switch (sim.kind) {
     case 'ok':
@@ -64,6 +71,7 @@ export async function runSimulation(sim: Simulation, attemptNumber: number, sign
 // setTimeout overflows above ~24.8 days, so long sleeps are chunked.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/** setTimeout-based sleep that rejects with the abort reason as soon as `signal` fires. */
 export async function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   let remaining = ms;
   while (remaining > 0) {

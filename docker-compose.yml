@@ -1,14 +1,16 @@
 name: webhook-processor
 
+# Shared settings for API, workers and migrator. Each value can be overridden
+# from the shell, e.g. `MAX_ATTEMPTS=3 LEASE_SECONDS=10 docker compose up`.
 x-backend-env: &backend-env
   DATABASE_URL: postgres://postgres:postgres@postgres:5432/webhooks
-  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
-  LEASE_SECONDS: ${LEASE_SECONDS:-15}
-  HEARTBEAT_SECONDS: ${HEARTBEAT_SECONDS:-5}
-  BACKOFF_BASE_SECONDS: ${BACKOFF_BASE_SECONDS:-1}
+  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}                  # attempts per retry budget before 'failed'
+  LEASE_SECONDS: ${LEASE_SECONDS:-15}               # crash recovery time; short so the kill demo is quick
+  HEARTBEAT_SECONDS: ${HEARTBEAT_SECONDS:-5}        # 3 heartbeats per lease
+  BACKOFF_BASE_SECONDS: ${BACKOFF_BASE_SECONDS:-1}  # retry delay = base * 2^(n-1), jittered
   BACKOFF_MAX_SECONDS: ${BACKOFF_MAX_SECONDS:-30}
-  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
-  POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-250}
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}     # events in flight per worker container
+  POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-250}        # idle poll interval per slot
 
 # All backend roles share one image (API, worker, migrator differ only by command).
 x-backend-image: &backend-image
@@ -32,6 +34,7 @@ services:
       timeout: 3s
       retries: 30
 
+  # Runs once and exits; API and workers wait for it to complete successfully.
   migrate:
     <<: *backend-image
     command: ["node", "dist/db/migrate-cli.js"]
@@ -83,6 +86,7 @@ services:
       api:
         condition: service_started
 
+  # Next.js operations page (http://localhost:3000).
   web:
     build:
       context: ./web

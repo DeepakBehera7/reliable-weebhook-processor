@@ -1,9 +1,19 @@
 'use client';
 
+/**
+ * Operations page: a single client component that polls the API every 2s.
+ * It reads GET /events and GET /stats, and can send test webhooks and trigger
+ * manual retries. Rendered fully in the browser, so it talks to the API
+ * directly (CORS is enabled on the API); there is no Next.js server logic.
+ */
+
 import { Fragment, useCallback, useEffect, useState, type CSSProperties } from 'react';
 
+// Inlined at build time (NEXT_PUBLIC_*). Must be reachable from the *browser*,
+// hence localhost:4000 rather than the compose-internal http://api:4000.
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
+// Response shapes, mirroring backend/src/events/events.types.ts.
 type Status = 'pending' | 'processing' | 'succeeded' | 'failed';
 
 interface Attempt {
@@ -63,6 +73,7 @@ export default function OperationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
+  // Fetch events and stats together so the counters and the table match.
   const load = useCallback(async () => {
     try {
       const qs = new URLSearchParams({ limit: '300', ...(filter ? { status: filter } : {}) });
@@ -79,6 +90,8 @@ export default function OperationsPage() {
     }
   }, [filter]);
 
+  // Load now, then poll while auto-refresh is on. Re-subscribes when the filter
+  // changes (load is recreated) and clears the timer on unmount.
   useEffect(() => {
     void load();
     if (!autoRefresh) return;
@@ -86,6 +99,8 @@ export default function OperationsPage() {
     return () => clearInterval(t);
   }, [load, autoRefresh]);
 
+  // Manual retry. The API answers 409 if the event is no longer 'failed'
+  // (e.g. someone already retried it), which we surface as an alert.
   const retry = async (eventId: string) => {
     const res = await fetch(`${API}/events/${encodeURIComponent(eventId)}/retry`, { method: 'POST' });
     if (!res.ok) alert(`Retry failed: ${(await res.json().catch(() => ({}))).message ?? res.status}`);
@@ -214,6 +229,7 @@ export default function OperationsPage() {
   );
 }
 
+/** Counter tiles. "events with >1 order row" turns red if duplicate protection ever fails. */
 function StatsBar({ stats }: { stats: Stats }) {
   const items: [string, string | number, string?][] = [
     ['events', stats.events],
@@ -244,6 +260,10 @@ function StatsBar({ stats }: { stats: Stats }) {
   );
 }
 
+/**
+ * Sends a test webhook. "copies" fires that many identical POSTs at the same
+ * time, a quick way to see duplicate protection from the UI.
+ */
 function SendEventForm({ onSent }: { onSent: () => void }) {
   const [eventId, setEventId] = useState('');
   const [simulate, setSimulate] = useState('ok');
@@ -291,6 +311,7 @@ function SendEventForm({ onSent }: { onSent: () => void }) {
   );
 }
 
+/** Processing history of one event: every attempt, which worker ran it, outcome and error. */
 function AttemptTable({ attempts }: { attempts: Attempt[] }) {
   if (attempts.length === 0) return <em style={{ color: '#59636e' }}>No attempts yet.</em>;
   return (
@@ -341,6 +362,7 @@ async function okJson<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+/** Local time with milliseconds: attempts are often only milliseconds apart. */
 function time(iso: string): string {
   const d = new Date(iso);
   return `${d.toLocaleTimeString()}.${String(d.getMilliseconds()).padStart(3, '0')}`;

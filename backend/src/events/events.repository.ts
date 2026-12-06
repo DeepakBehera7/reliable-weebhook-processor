@@ -41,6 +41,10 @@ export class EventsRepository {
   async ingest(eventId: string, type: string, payload: unknown, payloadHash: string): Promise<IngestResult> {
     // ON CONFLICT never touches payload/type: the first delivery wins. We only
     // count redeliveries so the duplicate behaviour is observable.
+    // The unique index on event_id serialises concurrent inserts of the same id:
+    // exactly one INSERT wins, the rest fall into the DO UPDATE branch.
+    // `xmax = 0` is true only for a freshly inserted row (an updated row has a
+    // non-zero xmax), which tells us whether this request created the event.
     const { rows } = await this.pool.query<{ inserted: boolean; same_payload: boolean; status: EventStatus }>(
       `INSERT INTO webhook_events (event_id, type, payload, payload_hash)
        VALUES ($1, $2, $3, $4)
@@ -75,7 +79,7 @@ export class EventsRepository {
            FROM webhook_events
            WHERE status = 'processing' AND lease_expires_at < now()
              AND attempt_count - budget_start >= $1
-           FOR UPDATE SKIP LOCKED
+           FOR UPDATE SKIP LOCKED  -- rows another worker is touching are left to that worker
          )
          UPDATE webhook_events e SET
            status = 'failed',
@@ -105,7 +109,7 @@ export class EventsRepository {
            FROM webhook_events
            WHERE (status = 'pending' AND next_attempt_at <= now())
               OR (status = 'processing' AND lease_expires_at < now() AND attempt_count - budget_start < $3)
-           ORDER BY next_attempt_at, id
+           ORDER BY next_attempt_at, id  -- oldest due work first (expired leases are naturally old)
            LIMIT $4
            FOR UPDATE SKIP LOCKED
          )
@@ -113,7 +117,7 @@ export class EventsRepository {
            status = 'processing',
            attempt_count = e.attempt_count + 1,
            locked_by = $1,
-           lease_token = gen_random_uuid(),
+           lease_token = gen_random_uuid(),              -- new fencing token: invalidates any previous owner
            lease_expires_at = now() + make_interval(secs => $2),
            updated_at = now()
          FROM candidate c
@@ -124,6 +128,7 @@ export class EventsRepository {
       if (claimed.rows.length === 0) return [];
 
       // 3. Close the attempt rows of any crashed workers we just took over from.
+      //    prev_token comes from the CTE, i.e. the value *before* our UPDATE replaced it.
       await this.closeAbandonedAttempts(
         client,
         claimed.rows.map((r) => r.prev_token).filter((t): t is string => t !== null),
@@ -164,7 +169,11 @@ export class EventsRepository {
     );
   }
 
-  /** Extends the lease. Returns false if this worker no longer owns the event. */
+  /**
+   * Extends the lease. Returns false if this worker no longer owns the event
+   * (the token changed because another worker reclaimed it), which tells the
+   * caller to abort the attempt.
+   */
   async heartbeat(id: string, leaseToken: string, leaseSeconds: number): Promise<boolean> {
     const res = await this.pool.query(
       `UPDATE webhook_events
@@ -260,6 +269,8 @@ export class EventsRepository {
    * reset, so attempt numbers keep increasing across budgets.
    */
   async manualRetry(eventId: string): Promise<ManualRetryResult> {
+    // `WHERE status = 'failed'` makes this a compare-and-set: two concurrent
+    // retry clicks cannot both succeed, and a pending/processing event is never touched.
     const res = await this.pool.query(
       `UPDATE webhook_events SET
          status = 'pending', budget_start = attempt_count, next_attempt_at = now(),
@@ -269,9 +280,12 @@ export class EventsRepository {
       [eventId],
     );
     if (res.rowCount === 1) {
+      // Re-read with the attempt history for the response; a worker may already
+      // have claimed it in between, which is fine (the view is informational).
       const event = await this.getEvent(eventId);
       return { outcome: 'ok', event: event! };
     }
+    // Nothing updated: distinguish "no such event" (404) from "not failed" (409).
     const existing = await this.pool.query<{ status: EventStatus }>(
       'SELECT status FROM webhook_events WHERE event_id = $1',
       [eventId],
@@ -327,6 +341,7 @@ export class EventsRepository {
         (SELECT count(*)::int FROM event_attempts) AS attempts
     `);
     const r = rows[0];
+    // GROUP BY omits statuses with no rows; default them to 0 so the UI always has all four.
     const byStatus = { pending: 0, processing: 0, succeeded: 0, failed: 0, ...r.by_status };
     return {
       events: r.events,
@@ -346,6 +361,10 @@ export class EventsRepository {
 
   // ------------------------------------------------------------------ helpers
 
+  /**
+   * Runs `fn` inside BEGIN/COMMIT on one dedicated connection. Any thrown error
+   * rolls back. The connection always goes back to the pool.
+   */
   private async tx<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
     let finished = false;
@@ -363,12 +382,22 @@ export class EventsRepository {
   }
 }
 
+/**
+ * orderId is optional (event schemas are deliberately loose), so a missing one
+ * becomes NULL. Non-string values are stored as their JSON text.
+ */
 export function extractOrderId(payload: any): string | null {
   const orderId = payload?.data?.orderId;
   if (orderId === undefined || orderId === null) return null;
   return typeof orderId === 'string' ? orderId : JSON.stringify(orderId);
 }
 
+/**
+ * Shared SELECT for the read endpoints: the event, its processed_orders row
+ * (at most one, guaranteed by UNIQUE) and its attempts aggregated as JSON in
+ * attempt order. LATERAL keeps the aggregation per event, so the outer LIMIT
+ * applies to events, not attempt rows.
+ */
 const EVENT_VIEW_SQL = `
   SELECT e.*,
          po.order_id AS po_order_id, po.processed_at AS po_processed_at,
@@ -387,6 +416,7 @@ const EVENT_VIEW_SQL = `
     FROM event_attempts ea WHERE ea.event_id = e.event_id
   ) a ON true`;
 
+/** Maps a snake_case DB row to the camelCase shape the API returns. */
 function toEventView(r: any): EventView {
   return {
     eventId: r.event_id,
@@ -395,7 +425,7 @@ function toEventView(r: any): EventView {
     payload: r.payload,
     attemptCount: r.attempt_count,
     attemptsInCurrentBudget: r.attempt_count - r.budget_start,
-    nextAttemptAt: r.status === 'pending' ? r.next_attempt_at : null,
+    nextAttemptAt: r.status === 'pending' ? r.next_attempt_at : null, // only meaningful while waiting
     lockedBy: r.locked_by,
     leaseExpiresAt: r.lease_expires_at,
     lastError: r.last_error,

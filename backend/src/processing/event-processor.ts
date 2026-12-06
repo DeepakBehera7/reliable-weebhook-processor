@@ -10,6 +10,11 @@ export interface ProcessorLogger {
   error(message: string): void;
 }
 
+/**
+ * Why an in-flight attempt was cancelled:
+ *  - lease_lost: someone else may own the event now, so we must not write anything
+ *  - shutdown:   we still own it, so we record a retryable failure and release it
+ */
 type AbortReason = 'lease_lost' | 'shutdown';
 
 class AttemptAborted extends Error {
@@ -27,8 +32,11 @@ class AttemptAborted extends Error {
  */
 export class EventProcessor {
   private stopping = false;
+  /** Aborted on stop() so idle slots wake up immediately instead of finishing their sleep. */
   private readonly stopController = new AbortController();
+  /** In-flight attempts keyed by lease token, so stop() can abort them after the grace period. */
   private readonly inFlight = new Map<string, AbortController>();
+  /** One promise per slot loop; they resolve when the loop exits. */
   private loops: Promise<void>[] = [];
 
   constructor(
@@ -70,6 +78,11 @@ export class EventProcessor {
     this.logger.log(`worker ${this.workerId} stopped`);
   }
 
+  /**
+   * One slot: claim -> process -> repeat. When the queue is empty it sleeps for
+   * the poll interval; when there is work it goes straight back for more.
+   * Errors (e.g. database briefly down) are logged and the loop keeps going.
+   */
   private async loop(): Promise<void> {
     while (!this.stopping) {
       let claimed = false;
@@ -94,6 +107,11 @@ export class EventProcessor {
     return true;
   }
 
+  /**
+   * Executes one claimed attempt and records its outcome. Never throws: every
+   * path ends either in a fenced DB write or in deliberately writing nothing
+   * (lease lost), in which case lease expiry hands the event to another worker.
+   */
   async process(claim: ClaimedEvent): Promise<void> {
     const tag = `${claim.eventId}#${claim.attemptNumber}`;
     this.logger.log(`claimed ${tag}`);
@@ -102,7 +120,11 @@ export class EventProcessor {
     const stopHeartbeat = this.startHeartbeat(claim, attempt);
 
     try {
+      // The "business work". It runs outside any DB transaction, so a slow:N
+      // attempt does not hold a connection or row lock for N seconds.
       await runSimulation(parseSimulation(claim.payload?.data?.simulate), claim.attemptNumber, attempt.signal);
+      // Stop heartbeating before committing: from here the fenced UPDATE in
+      // completeSuccess decides ownership, and a late heartbeat adds nothing.
       stopHeartbeat();
       const result = await this.repo.completeSuccess(claim);
       if (result === 'completed') this.logger.log(`succeeded ${tag}`);
@@ -110,6 +132,9 @@ export class EventProcessor {
     } catch (err) {
       stopHeartbeat();
       const reason = attempt.signal.reason;
+      // Lease lost: another worker may already be running this event. Writing a
+      // failure would be rejected by fencing anyway; the reclaimer has already
+      // closed our attempt row as lease_expired.
       if (reason instanceof AttemptAborted && reason.reason === 'lease_lost') {
         this.logger.warn(`abandoned ${tag}: lease lost`);
         return;
@@ -122,9 +147,14 @@ export class EventProcessor {
   }
 
   private async recordFailure(claim: ClaimedEvent, err: unknown, tag: string): Promise<void> {
+    // Only errors we explicitly mark non-retryable (e.g. invalid simulate value)
+    // skip retries. Unknown errors are assumed transient: retrying a bug costs a
+    // few attempts, while giving up on a transient error would lose the event.
     const permanent = err instanceof ProcessingError && !err.retryable;
     const message =
       err instanceof AttemptAborted ? 'worker shutting down before the attempt finished' : errorMessage(err);
+    // Backoff is based on the attempt number within the current budget, so a
+    // manually retried event starts with short delays again.
     const delay = backoffSeconds(
       claim.attemptNumber - claim.budgetStart,
       this.cfg.backoffBaseSeconds,
@@ -157,8 +187,11 @@ export class EventProcessor {
    */
   private startHeartbeat(claim: ClaimedEvent, attempt: AbortController): () => void {
     const leaseMs = this.cfg.leaseSeconds * 1000;
+    // Our own pessimistic view of when the lease runs out. Measured from when a
+    // heartbeat was *sent* (not answered), so it can only be earlier than the
+    // database's real expiry, never later.
     let localDeadline = Date.now() + leaseMs;
-    let inFlight = false;
+    let inFlight = false; // skip a tick if the previous heartbeat query is still running
     let stopped = false;
 
     const abort = (why: string) => {
