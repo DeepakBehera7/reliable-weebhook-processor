@@ -20,12 +20,15 @@ export default async function globalSetup(): Promise<void> {
   const { default: EmbeddedPostgres } = await dynamicImport('embedded-postgres');
 
   const port = await freePort();
+  const databaseDir = mkdtempSync(join(tmpdir(), 'wp-test-pg-'));
   const pg = new EmbeddedPostgres({
-    databaseDir: mkdtempSync(join(tmpdir(), 'wp-test-pg-')),
+    databaseDir,
     port,
     user: 'postgres',
     password: 'postgres',
-    persistent: false,
+    // We delete the data dir ourselves in teardown (with retries): the library's
+    // own cleanup can fail with EBUSY on Windows and leave Jest hanging.
+    persistent: true,
     onLog: () => undefined,
     onError: () => undefined,
   });
@@ -33,6 +36,7 @@ export default async function globalSetup(): Promise<void> {
   await pg.start();
   await pg.createDatabase('webhooks_test');
   (globalThis as any).__EMBEDDED_PG__ = pg;
+  (globalThis as any).__EMBEDDED_PG_DIR__ = databaseDir;
   process.env.TEST_DATABASE_URL = `postgres://postgres:postgres@127.0.0.1:${port}/webhooks_test`;
 }
 
