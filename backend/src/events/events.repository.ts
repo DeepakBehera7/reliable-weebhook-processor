@@ -298,6 +298,17 @@ export class EventsRepository {
     return rows.length ? toEventView(rows[0]) : null;
   }
 
+  /** Raw rows of the business table, so duplicate protection can be checked directly. */
+  async processedOrders(eventId?: string): Promise<{ orderId: string | null; eventId: string; processedAt: Date }[]> {
+    const { rows } = await this.pool.query(
+      `SELECT order_id, event_id, processed_at FROM processed_orders
+       WHERE ($1::text IS NULL OR event_id = $1)
+       ORDER BY processed_at DESC LIMIT 1000`,
+      [eventId ?? null],
+    );
+    return rows.map((r) => ({ orderId: r.order_id, eventId: r.event_id, processedAt: r.processed_at }));
+  }
+
   async stats(): Promise<StatsView> {
     const { rows } = await this.pool.query(`
       SELECT

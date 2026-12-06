@@ -45,6 +45,11 @@ export class EventsController {
     return res.event;
   }
 
+  @Get('processed-orders')
+  processedOrders(@Query('eventId') eventId?: string) {
+    return this.repo.processedOrders(eventId);
+  }
+
   @Get('stats')
   stats() {
     return this.repo.stats();
